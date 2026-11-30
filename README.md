@@ -15,6 +15,19 @@ everything it started. No process is leaked: what a command leaves behind
 in the background is stopped when it ends, so a server is started as a job
 (see [Background processes](#background-processes)). See [the protocol](docs/protocol.md).
 
+## Install with Nix
+
+On x86-64 or ARM64 Linux with flakes enabled, install `ghostd` into your profile.
+
+```sh
+nix profile add github:GhostRack-io/ghostd#ghostd
+```
+
+Nix builds from source. A NixOS configuration can add the flake's
+`packages.<system>.ghostd` to `environment.systemPackages`, which puts the
+daemon at `/run/current-system/sw/bin/ghostd`. After upgrading a running daemon,
+use `ghostd stop` so the next connection starts the new version.
+
 ## Install from source
 
 On the machine (Linux, x86_64 or aarch64), from a checkout:
