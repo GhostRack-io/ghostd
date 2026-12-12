@@ -32,7 +32,7 @@ use ghostd_protocol::v2::{Error, ErrorKind, Screen, SessionEnd, Until};
 use ghostd_protocol::{FrameDecoder, decode};
 
 use super::{
-    Arc, AtomicBool, Command, Count, Duration, ExitCode, File, Instant, Leftovers, Mutex,
+    Arc, AtomicBool, Command, Count, Duration, ExitCode, File, Instant, Keep, Leftovers, Mutex,
     MutexGuard, Ordering, Path, PoisonError, RecvTimeoutError, SETTLE, Shared, Signal, Signals,
     SpecFile, State, StatusFile, Stdio, StreamStatus, Supervise, copy, fs, jobfiles, killpg, mpsc,
     now_ms, pid_of, procfs, thread, write_status,
@@ -589,7 +589,7 @@ pub fn run(dir: &Path) -> ExitCode {
     status.processes = 1;
     status.started_at_ms = now_ms();
     let shared = Arc::new(Shared {
-        dir: dir.to_path_buf(),
+        keep: Keep::Files(dir.to_path_buf()),
         status: Mutex::new(status),
         dirty: AtomicBool::new(false),
         log_max: spec.log_max_bytes.max(1),

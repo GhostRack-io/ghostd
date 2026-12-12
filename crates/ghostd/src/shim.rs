@@ -24,11 +24,17 @@
 //! They are not waited for; when the shim exits they go to init. An Exec
 //! with `keep_on_timeout` answered at its timeout follows the job rule from
 //! then on (see [`jobfiles::claim_rule`]).
+//!
+//! `ghostd shim --memory` runs an Exec that keeps no job the same way,
+//! without a job directory: it reads what to run from its stdin, keeps the
+//! last bytes of each stream in memory and reports to the worker over its
+//! stdout (see [`crate::shimpipe`]). Its stdin is its lifeline: when the
+//! worker's end closes, it stops the whole tree as on SIGTERM.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
@@ -54,6 +60,7 @@ use crate::jobfiles::{
     StreamStatus, log_name, rotated_name, write_status,
 };
 use crate::procfs;
+use crate::shimpipe::{self, MAX_HEADER, Report, StreamEnd, Tail};
 use crate::util::now_ms;
 
 pub mod session;
@@ -62,10 +69,21 @@ pub use session::{SOCKET, pty_exec, run as run_session};
 enum Event {
     Signal(i32),
     PipeClosed,
+    /// The worker's end of a memory-mode shim's stdin closed.
+    LifelineClosed,
+}
+
+/// Where the shim keeps what it learns.
+enum Keep {
+    /// The job's directory: `status.json` and the logs.
+    Files(PathBuf),
+    /// Memory mode: the last bytes of stdout and stderr, reported at the
+    /// end.
+    Memory(Mutex<[Tail; 2]>),
 }
 
 struct Shared {
-    dir: PathBuf,
+    keep: Keep,
     status: Mutex<StatusFile>,
     dirty: AtomicBool,
     log_max: u64,
@@ -78,12 +96,59 @@ impl Shared {
 
     /// Writes the status as it is now, holding the lock while writing so
     /// that writes never interleave and a later write never carries older
-    /// values.
+    /// values. Memory mode writes nothing.
     fn write(&self, sync: bool) {
         let status = self.status();
         self.dirty.store(false, Ordering::Relaxed);
-        let _ = write_status(&self.dir, &status, sync);
+        if let Keep::Files(dir) = &self.keep {
+            let _ = write_status(dir, &status, sync);
+        }
     }
+
+    /// Memory mode: reports the final state and the streams' last bytes
+    /// to the worker, once nothing is left of the Exec.
+    fn end(&self) {
+        let Keep::Memory(tails) = &self.keep else {
+            return;
+        };
+        let status = self.status().clone();
+        let tails = tails.lock().unwrap_or_else(PoisonError::into_inner);
+        let [stdout, stderr] = &*tails;
+        let report = Report::Ended {
+            state: status.state,
+            code: status.code,
+            signal: status.signal,
+            timed_out: status.timed_out,
+            stopped: status.stopped,
+            started_at_ms: status.started_at_ms,
+            ended_at_ms: status.ended_at_ms,
+            stdout: StreamEnd {
+                total: stdout.total(),
+            },
+            stderr: StreamEnd {
+                total: stderr.total(),
+            },
+        };
+        let mut out = io::stdout().lock();
+        let _ = shimpipe::write_json(&mut out, &report)
+            .and_then(|()| shimpipe::write_frame(&mut out, &stdout.bytes()))
+            .and_then(|()| shimpipe::write_frame(&mut out, &stderr.bytes()))
+            .and_then(|()| out.flush());
+    }
+}
+
+/// Memory mode: tells the worker how the start went.
+fn report(report: &Report) {
+    let mut out = io::stdout().lock();
+    let _ = shimpipe::write_json(&mut out, report).and_then(|()| out.flush());
+}
+
+/// Memory mode: reads what to run (and its stdin) from the worker.
+fn read_start() -> io::Result<(shimpipe::Start, Vec<u8>)> {
+    let mut input = io::stdin().lock();
+    let start: shimpipe::Start = shimpipe::parse(&shimpipe::read_frame(&mut input, MAX_HEADER)?)?;
+    let stdin = shimpipe::read_frame(&mut input, ghostd_protocol::MAX_FRAME)?;
+    Ok((start, stdin))
 }
 
 /// After the program ends by itself, how long what it left behind may take
@@ -136,14 +201,33 @@ fn pid_of(raw: u32) -> Pid {
     Pid::from_raw(i32::try_from(raw).unwrap_or(i32::MAX))
 }
 
-#[allow(clippy::too_many_lines)]
+/// `ghostd shim <job-dir>`.
 pub fn run(dir: &Path) -> ExitCode {
+    run_job(Some(dir))
+}
+
+/// `ghostd shim --memory`.
+pub fn run_memory() -> ExitCode {
+    run_job(None)
+}
+
+/// Runs a job's program: from its directory, or in memory mode (`dir`
+/// `None`) from what the worker writes to our stdin.
+#[allow(clippy::too_many_lines)]
+fn run_job(dir: Option<&Path>) -> ExitCode {
     // Our own session: no terminal, no SIGHUP from the caller's session,
     // and nothing the worker's death can reach.
     let _ = nix::unistd::setsid();
     let _ = nix::sys::prctl::set_child_subreaper(true);
-    let Ok(spec) = jobfiles::read_spec(dir) else {
-        return ExitCode::from(2);
+    let (spec, mut stdin, output_cap) = match dir {
+        Some(dir) => match jobfiles::read_spec(dir) {
+            Ok(spec) => (spec, None, 0),
+            Err(_) => return ExitCode::from(2),
+        },
+        None => match read_start() {
+            Ok((start, stdin)) => (start.spec, Some(stdin), start.output_cap),
+            Err(_) => return ExitCode::from(2),
+        },
     };
     let (tx, rx) = mpsc::channel::<Event>();
     let Ok(mut signals) = Signals::new([SIGCHLD, SIGTERM, SIGINT, SIGHUP]) else {
@@ -157,6 +241,24 @@ pub fn run(dir: &Path) -> ExitCode {
                     break;
                 }
             }
+        });
+    }
+    if dir.is_none() {
+        // The worker holds our stdin open while it waits for the answer;
+        // its end closes only when it died (or gave up on us).
+        let tx = tx.clone();
+        thread::spawn(move || {
+            let mut sink = [0u8; 256];
+            let mut input = io::stdin();
+            loop {
+                match input.read(&mut sink) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send(Event::LifelineClosed);
         });
     }
     let me = std::process::id();
@@ -193,8 +295,13 @@ pub fn run(dir: &Path) -> ExitCode {
                 .first()
                 .map(|a| String::from_utf8_lossy(&a.0).into_owned())
                 .unwrap_or_default();
+            let message = format!("cannot start {program:?}: {e}");
+            let Some(dir) = dir else {
+                report(&Report::FailedToStart { message });
+                return ExitCode::SUCCESS;
+            };
             status.state = State::FailedToStart;
-            status.message = Some(format!("cannot start {program:?}: {e}"));
+            status.message = Some(message);
             status.ended_at_ms = Some(now_ms());
             status.finished_at_ms = status.ended_at_ms;
             status.tree_gone = true;
@@ -204,21 +311,40 @@ pub fn run(dir: &Path) -> ExitCode {
     };
     let program = child.id();
     let started = Instant::now();
-    // The program holds its stdin open; the bytes need not stay on disk.
-    if spec.stdin {
-        let _ = fs::remove_file(dir.join(STDIN));
+    if let Some(dir) = dir {
+        // The program holds its stdin open; the bytes need not stay on
+        // disk.
+        if spec.stdin {
+            let _ = fs::remove_file(dir.join(STDIN));
+        }
+    } else if let (Some(bytes), Some(mut pipe)) = (stdin.take(), child.stdin.take()) {
+        // Fed through a pipe, closed after the last byte. A program that
+        // ends (or closes its stdin) before reading it all is no error.
+        thread::spawn(move || {
+            let _ = pipe.write_all(&bytes);
+        });
     }
     status.pid = Some(program);
     status.pgid = Some(program);
     status.processes = 1;
     status.started_at_ms = now_ms();
+    let keep = dir.map_or_else(
+        || {
+            let cap = usize::try_from(output_cap).unwrap_or(usize::MAX);
+            Keep::Memory(Mutex::new([Tail::new(cap), Tail::new(cap)]))
+        },
+        |dir| Keep::Files(dir.to_path_buf()),
+    );
     let shared = Arc::new(Shared {
-        dir: dir.to_path_buf(),
+        keep,
         status: Mutex::new(status),
         dirty: AtomicBool::new(false),
         log_max: spec.log_max_bytes.max(1),
     });
     shared.write(true);
+    if dir.is_none() {
+        report(&Report::Started { pid: program });
+    }
     let mut pipes_open = 0;
     if let Some(out) = child.stdout.take() {
         spawn_copier(&shared, out, Stream::Stdout, tx.clone());
@@ -279,11 +405,11 @@ pub fn run(dir: &Path) -> ExitCode {
             wait = wait.min(d.saturating_duration_since(Instant::now()));
         }
         match rx.recv_timeout(wait) {
-            Ok(Event::Signal(SIGTERM | SIGINT)) => {
+            Ok(Event::Signal(SIGTERM | SIGINT) | Event::LifelineClosed) => {
                 // A stop takes everything below us, also what a program
                 // that already ended left in its own session.
                 if supervise.stop.is_none() {
-                    let grace = requested_grace(dir).unwrap_or(spec.stop_grace_ms);
+                    let grace = dir.and_then(requested_grace).unwrap_or(spec.stop_grace_ms);
                     supervise.begin_stop(grace);
                 }
             }
@@ -306,7 +432,8 @@ pub fn run(dir: &Path) -> ExitCode {
             supervise.count.next = now;
             if supervise.stop.is_none() {
                 if rule == Rule::Undecided {
-                    rule = decide(dir);
+                    // Memory mode never keeps on a timeout.
+                    rule = dir.map_or(Rule::Stop, decide);
                 }
                 if rule == Rule::Stop {
                     // An Exec leaks nothing: what it left in its session
@@ -345,6 +472,7 @@ pub fn run(dir: &Path) -> ExitCode {
                 // The usual case: nothing left to stop, one final write.
                 supervise.finish();
                 shared.write(true);
+                shared.end();
                 return ExitCode::SUCCESS;
             }
             shared.write(true);
@@ -369,12 +497,13 @@ pub fn run(dir: &Path) -> ExitCode {
     while pipes_open > 0 {
         match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
             Ok(Event::PipeClosed) => pipes_open -= 1,
-            Ok(Event::Signal(_)) => {}
+            Ok(Event::Signal(_) | Event::LifelineClosed) => {}
             Err(_) => break,
         }
     }
     supervise.finish();
     shared.write(true);
+    shared.end();
     ExitCode::SUCCESS
 }
 
@@ -382,7 +511,7 @@ fn requested_grace(dir: &Path) -> Option<u64> {
     fs::read_to_string(dir.join(STOP)).ok()?.trim().parse().ok()
 }
 
-fn command(dir: &Path, spec: &SpecFile) -> std::io::Result<Command> {
+fn command(dir: Option<&Path>, spec: &SpecFile) -> std::io::Result<Command> {
     let (program, args) = spec
         .argv
         .split_first()
@@ -399,11 +528,12 @@ fn command(dir: &Path, spec: &SpecFile) -> std::io::Result<Command> {
         command.env(OsStr::from_bytes(&name.0), OsStr::from_bytes(&value.0));
     }
     command.current_dir(OsStr::from_bytes(&spec.cwd.0));
-    if spec.stdin {
-        command.stdin(File::open(dir.join(STDIN))?);
-    } else {
-        command.stdin(Stdio::null());
-    }
+    match dir {
+        Some(dir) if spec.stdin => command.stdin(File::open(dir.join(STDIN))?),
+        // Memory mode: the shim feeds it.
+        None if spec.stdin => command.stdin(Stdio::piped()),
+        _ => command.stdin(Stdio::null()),
+    };
     command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -737,7 +867,14 @@ fn open_log(path: &Path) -> Option<File> {
 /// `log_error` says so) so that the program never blocks on a full pipe.
 /// `seen` gets every chunk read, before it is written.
 fn copy<R: Read>(shared: &Shared, mut pipe: R, stream: Stream, mut seen: impl FnMut(&[u8])) {
-    let path = shared.dir.join(log_name(stream));
+    let dir = match &shared.keep {
+        Keep::Files(dir) => dir,
+        Keep::Memory(tails) => {
+            keep_tail(tails, pipe, stream);
+            return;
+        }
+    };
+    let path = dir.join(log_name(stream));
     let mut file = open_log(&path);
     let mut size = file
         .as_ref()
@@ -756,7 +893,7 @@ fn copy<R: Read>(shared: &Shared, mut pipe: R, stream: Stream, mut seen: impl Fn
         while !chunk.is_empty() {
             let mut room = shared.log_max.saturating_sub(size);
             if room == 0 {
-                if rotate(shared, stream, &mut file) {
+                if rotate(shared, dir, stream, &mut file) {
                     size = 0;
                     room = shared.log_max;
                 } else {
@@ -792,25 +929,45 @@ fn copy<R: Read>(shared: &Shared, mut pipe: R, stream: Stream, mut seen: impl Fn
     }
 }
 
+/// Memory mode: reads a pipe until EOF, keeping its last bytes. It never
+/// stops reading while the pipe is open, so the program never blocks on a
+/// full pipe.
+fn keep_tail<R: Read>(tails: &Mutex<[Tail; 2]>, mut pipe: R, stream: Stream) {
+    let index = match stream {
+        Stream::Stdout => 0,
+        Stream::Stderr => 1,
+    };
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = match pipe.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        tails.lock().unwrap_or_else(PoisonError::into_inner)[index].push(&buf[..n]);
+    }
+}
+
 /// Moves the current log to `.1` (replacing the older one) and starts a
 /// new one, under the exclusive log lock, writing the new offsets before
 /// the lock is released: a reader holding the shared lock always sees
 /// files and offsets that agree.
-fn rotate(shared: &Shared, stream: Stream, file: &mut Option<File>) -> bool {
+fn rotate(shared: &Shared, dir: &Path, stream: Stream, file: &mut Option<File>) -> bool {
     let Ok(lock_file) = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .mode(0o600)
-        .open(shared.dir.join(LOG_LOCK))
+        .open(dir.join(LOG_LOCK))
     else {
         return false;
     };
     let Ok(lock) = Flock::lock(lock_file, FlockArg::LockExclusive) else {
         return false;
     };
-    let current = shared.dir.join(log_name(stream));
-    if fs::rename(&current, shared.dir.join(rotated_name(stream))).is_err() {
+    let current = dir.join(log_name(stream));
+    if fs::rename(&current, dir.join(rotated_name(stream))).is_err() {
         return false;
     }
     *file = open_log(&current);
@@ -831,7 +988,7 @@ mod tests {
 
     fn shared(dir: &Path) -> Shared {
         Shared {
-            dir: dir.to_path_buf(),
+            keep: Keep::Files(dir.to_path_buf()),
             status: Mutex::new(StatusFile::default()),
             dirty: AtomicBool::new(false),
             log_max: 1 << 20,

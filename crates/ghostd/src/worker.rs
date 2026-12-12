@@ -40,6 +40,23 @@ const SOCKET_CHECK: Duration = Duration::from_secs(10);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often finished jobs are collected.
 const GC_EVERY: Duration = Duration::from_mins(10);
+/// How soon after the last collection one may run because the job
+/// directories passed `max_jobs_kept`: a collection reads every one.
+const GC_WAKE_GAP: Duration = Duration::from_mins(1);
+
+/// Waits for the next collection: `every` after the `last`, or when woken,
+/// at least `gap` after it.
+async fn next_collection(
+    wake: &tokio::sync::Notify,
+    last: tokio::time::Instant,
+    every: Duration,
+    gap: Duration,
+) {
+    tokio::select! {
+        () = tokio::time::sleep_until(last + every) => {}
+        () = wake.notified() => tokio::time::sleep_until(last + gap).await,
+    }
+}
 
 /// Whether a peer may use this daemon: only its own user.
 #[must_use]
@@ -210,6 +227,7 @@ async fn serve(shared: Arc<Shared>) -> ExitCode {
         let paths = shared.paths.clone();
         tokio::spawn(async move {
             loop {
+                let last = tokio::time::Instant::now();
                 let s = Arc::clone(&sessions);
                 if let Ok(removed) = tokio::task::spawn_blocking(move || s.gc()).await
                     && removed > 0
@@ -235,7 +253,7 @@ async fn serve(shared: Arc<Shared>) -> ExitCode {
                         );
                     }
                 }
-                tokio::time::sleep(GC_EVERY).await;
+                next_collection(&jobs.gc_wake, last, GC_EVERY, GC_WAKE_GAP).await;
             }
         });
     }
@@ -871,6 +889,42 @@ mod tests {
         assert!(unread.contains("cannot read"), "{unread}");
         assert!(unread.contains("host-id: broken"), "{unread}");
         assert!(unread.contains(&ours.to_string()), "{unread}");
+    }
+
+    #[tokio::test]
+    async fn a_wake_collects_soon_and_a_burst_at_most_once_a_gap() {
+        use tokio::time::Instant;
+        let wake = tokio::sync::Notify::new();
+        let every = Duration::from_secs(30);
+        let gap = Duration::from_millis(200);
+        // Not woken: the regular interval (cut short here).
+        let last = Instant::now();
+        assert!(
+            tokio::time::timeout(gap * 2, next_collection(&wake, last, every, gap))
+                .await
+                .is_err()
+        );
+        // Woken: one gap after the last collection, not the interval.
+        let last = Instant::now();
+        wake.notify_one();
+        next_collection(&wake, last, every, gap).await;
+        let waited = last.elapsed();
+        assert!(waited >= gap && waited < every, "{waited:?}");
+        // A burst of wakes: each collection still a gap after the last.
+        let mut runs = Vec::new();
+        let begun = Instant::now();
+        for _ in 0..3 {
+            let last = Instant::now();
+            runs.push(last);
+            for _ in 0..50 {
+                wake.notify_one();
+            }
+            next_collection(&wake, last, every, gap).await;
+        }
+        for pair in runs.windows(2) {
+            assert!(pair[1] - pair[0] >= gap);
+        }
+        assert!(begun.elapsed() >= gap * 3);
     }
 
     #[test]

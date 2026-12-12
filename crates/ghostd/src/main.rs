@@ -15,6 +15,7 @@ mod sessions;
 mod sessproto;
 mod setup;
 mod shim;
+mod shimpipe;
 mod supervisor;
 mod util;
 mod waits;
@@ -59,9 +60,14 @@ enum Command {
     /// the worker).
     #[command(hide = true)]
     Shim {
-        job_dir: PathBuf,
+        #[arg(required_unless_present = "memory")]
+        job_dir: Option<PathBuf>,
         #[arg(long)]
         session: bool,
+        /// Run an Exec that keeps no job: what to run comes on stdin, the
+        /// answer goes to stdout.
+        #[arg(long, conflicts_with_all = ["job_dir", "session"])]
+        memory: bool,
     },
     /// Start a session's program on its terminal (started by its shim).
     #[command(hide = true)]
@@ -96,14 +102,18 @@ fn main() -> ExitCode {
         Command::Stdio { client } => relay::run(&paths, client),
         Command::Daemon => supervisor::daemon(&paths),
         Command::Worker => worker::run(&paths),
+        Command::Shim { memory: true, .. } => shim::run_memory(),
         Command::Shim {
-            job_dir,
+            job_dir: Some(job_dir),
             session: false,
+            ..
         } => shim::run(&job_dir),
         Command::Shim {
-            job_dir,
+            job_dir: Some(job_dir),
             session: true,
+            ..
         } => shim::run_session(&job_dir),
+        Command::Shim { job_dir: None, .. } => ExitCode::from(2),
         Command::PtyExec { tty, argv } => shim::pty_exec(&tty, &argv),
         Command::Setup {
             origin,

@@ -1,5 +1,9 @@
 //! Jobs, seen from the worker: starting shims, reading their state and
 //! logs, stopping them and collecting old ones.
+//!
+//! An Exec nobody can ask about again (no `job_id`, no `keep_on_timeout`,
+//! an argv) keeps no job: its shim runs in memory mode, without a job
+//! directory, and answers over pipes (see [`crate::shimpipe`]).
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io;
@@ -7,6 +11,7 @@ use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ghostd_protocol::v1::{
@@ -25,6 +30,7 @@ use crate::jobfiles::{
 };
 use crate::procfs;
 use crate::shim::SETTLE;
+use crate::shimpipe::{self, MAX_HEADER, Report};
 use crate::util::{B64, atomic_write, err, io_error, now_ms, random_hex, resolve};
 
 /// How long a `JobWait` may wait.
@@ -38,11 +44,44 @@ const ABANDONED_AFTER: Duration = Duration::from_hours(1);
 const EXEC_OUTPUT_BUDGET: usize = ghostd_protocol::MAX_FRAME - 64 * 1024;
 /// How often job state is polled.
 pub const POLL: Duration = Duration::from_millis(50);
+/// What the Execs running in memory may hold at once, each twice its
+/// `output_cap` (the two streams' last bytes) and its stdin. One that does
+/// not fit runs with a job directory.
+pub const MEMORY_EXEC_BUDGET: u64 = 64 * 1024 * 1024;
+/// How long a shim may take to start the program.
+const START_WAIT: Duration = Duration::from_secs(10);
 
 pub struct Jobs {
     root: PathBuf,
     config: Config,
     start_lock: tokio::sync::Mutex<()>,
+    /// The Execs running in memory and the job starts under way, counted
+    /// with the running job directories against `max_running_jobs`.
+    reserved: AtomicU64,
+    /// What the Execs running in memory hold (see [`MEMORY_EXEC_BUDGET`]).
+    memory_used: AtomicU64,
+    /// Wakes the collector when the job directories pass `max_jobs_kept`.
+    pub gc_wake: tokio::sync::Notify,
+    /// The program a memory-mode shim runs as (this binary; tests swap it).
+    shim: PathBuf,
+}
+
+/// A place among the running jobs, given back when dropped.
+struct Reserved(Arc<Jobs>);
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        self.0.reserved.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A share of [`MEMORY_EXEC_BUDGET`], given back when dropped.
+struct Budget(Arc<Jobs>, u64);
+
+impl Drop for Budget {
+    fn drop(&mut self) {
+        self.0.memory_used.fetch_sub(self.1, Ordering::SeqCst);
+    }
 }
 
 /// A job's (or a session's) state as read from its directory.
@@ -122,7 +161,39 @@ impl Jobs {
             root,
             config,
             start_lock: tokio::sync::Mutex::new(()),
+            reserved: AtomicU64::new(0),
+            memory_used: AtomicU64::new(0),
+            gc_wake: tokio::sync::Notify::new(),
+            shim: PathBuf::from("/proc/self/exe"),
         }
+    }
+
+    /// Takes a place among the running jobs, or `Busy`. Both kinds of
+    /// start count themselves in [`Jobs::reserved`] before they count the
+    /// running job directories, so of two at once each sees the other.
+    /// Also answers how many job directories there are.
+    fn reserve_running(self: &Arc<Self>) -> Result<(Reserved, usize), Error> {
+        let others = self.reserved.fetch_add(1, Ordering::SeqCst);
+        let reserved = Reserved(Arc::clone(self));
+        let (running, finished) = self.counts();
+        let busy = running as u64 + others;
+        if busy >= self.config.max_running_jobs {
+            return Err(err(
+                ErrorKind::Busy,
+                format!(
+                    "{busy} jobs and execs run, the most allowed (max_running_jobs); stop or \
+                     wait for one"
+                ),
+            ));
+        }
+        Ok((reserved, running + finished))
+    }
+
+    /// A share of the memory budget, `None` when it does not fit.
+    fn reserve_memory(self: &Arc<Self>, cost: u64) -> Option<Budget> {
+        let before = self.memory_used.fetch_add(cost, Ordering::SeqCst);
+        let budget = Budget(Arc::clone(self), cost);
+        (before.saturating_add(cost) <= MEMORY_EXEC_BUDGET).then_some(budget)
     }
 
     fn dir(&self, id: &str) -> Result<PathBuf, Error> {
@@ -277,13 +348,14 @@ impl Jobs {
     }
 
     /// Resolves an [`ExecSpec`] into what the shim runs, writing the stdin
-    /// and script files into `dir`.
+    /// and script files into `dir` (none in memory mode, which runs no
+    /// script and takes stdin through a pipe).
     #[allow(clippy::too_many_lines)]
     fn prepare(
         &self,
         spec: &ExecSpec,
         kind: Kind,
-        dir: &Path,
+        dir: Option<&Path>,
         digest: String,
     ) -> Result<SpecFile, Error> {
         let mut argv: Vec<Vec<u8>> = match &spec.program {
@@ -301,6 +373,9 @@ impl Jobs {
                 interpreter,
                 args,
             } => {
+                let Some(dir) = dir else {
+                    return Err(err(ErrorKind::Internal, "a script needs a job directory"));
+                };
                 let script = dir.join(SCRIPT);
                 atomic_write(&script, body, 0o700, false)
                     .map_err(|e| io_error(&e, "writing the script"))?;
@@ -365,7 +440,7 @@ impl Jobs {
                 spec.timeout_ms
             }
         };
-        if let Some(stdin) = &spec.stdin {
+        if let (Some(stdin), Some(dir)) = (&spec.stdin, dir) {
             atomic_write(&dir.join(STDIN), stdin, 0o600, false)
                 .map_err(|e| io_error(&e, "writing stdin"))?;
         }
@@ -417,8 +492,8 @@ impl Jobs {
     }
 
     /// Creates the job's directory and spec (or finds the job a repeat
-    /// names).
-    fn create(&self, spec: &ExecSpec, kind: Kind) -> Result<Created, Error> {
+    /// names). Past `max_jobs_kept` job directories it wakes the collector.
+    fn create(self: &Arc<Self>, spec: &ExecSpec, kind: Kind) -> Result<Created, Error> {
         let digest = spec_digest(spec);
         if let Some(id) = &spec.job_id {
             if !valid_id(id) {
@@ -432,15 +507,7 @@ impl Jobs {
                 return Self::existing(id, dir, kind, &digest).map(Created::Exists);
             }
         }
-        let (running, _) = self.counts();
-        if running as u64 >= self.config.max_running_jobs {
-            return Err(err(
-                ErrorKind::Busy,
-                format!(
-                    "{running} jobs run, the most allowed (max_running_jobs); stop or wait for one"
-                ),
-            ));
-        }
+        let (reserved, kept) = self.reserve_running()?;
         let id = match &spec.job_id {
             Some(id) => id.clone(),
             None => format!(
@@ -453,7 +520,7 @@ impl Jobs {
             .mode(0o700)
             .create(&dir)
             .map_err(|e| io_error(&e, "creating the job directory"))?;
-        let file = match self.prepare(spec, kind, &dir, digest) {
+        let file = match self.prepare(spec, kind, Some(&dir), digest) {
             Ok(file) => file,
             Err(e) => {
                 let _ = fs::remove_dir_all(&dir);
@@ -466,7 +533,10 @@ impl Jobs {
             let _ = fs::remove_dir_all(&dir);
             return Err(io_error(&e, "writing the job's spec"));
         }
-        Ok(Created::New(id, dir))
+        if kept as u64 + 1 > self.config.max_jobs_kept {
+            self.gc_wake.notify_one();
+        }
+        Ok(Created::New(id, dir, reserved))
     }
 
     /// Starts a shim for `spec` and waits until it has started the program
@@ -477,8 +547,9 @@ impl Jobs {
         let _guard = self.start_lock.lock().await;
         let this = Arc::clone(self);
         let created = blocking(move || this.create(&spec, kind)).await?;
-        let (id, dir) = match created {
-            Created::New(id, dir) => (id, dir),
+        // Counted among the running until the shim's status says so.
+        let (id, dir, _reserved) = match created {
+            Created::New(id, dir, reserved) => (id, dir, reserved),
             Created::Exists(started) => return Err(StartError::Exists(started)),
         };
         let mut command = tokio::process::Command::new("/proc/self/exe");
@@ -518,7 +589,7 @@ impl Jobs {
                 )
                 .into());
             }
-            if begun.elapsed() > Duration::from_secs(10) {
+            if begun.elapsed() > START_WAIT {
                 return Err(err(
                     ErrorKind::Internal,
                     format!("the shim of {id} did not start the program within 10 s"),
@@ -551,7 +622,8 @@ impl Jobs {
         }
     }
 
-    /// Runs `spec` to its end or its timeout.
+    /// Runs `spec` to its end or its timeout: in memory when nobody can
+    /// ask about it again, else as a job.
     ///
     /// # Errors
     ///
@@ -564,6 +636,15 @@ impl Jobs {
                 ErrorKind::TooLarge,
                 format!("output_cap is at most {MAX_OUTPUT_CAP}"),
             ));
+        }
+        if spec.job_id.is_none()
+            && !spec.keep_on_timeout
+            && matches!(spec.program, Program::Argv(_))
+        {
+            let stdin = spec.stdin.as_ref().map_or(0, Vec::len) as u64;
+            if let Some(budget) = self.reserve_memory(cap.saturating_mul(2).saturating_add(stdin)) {
+                return self.exec_in_memory(spec, cap, budget).await;
+            }
         }
         let started = match self.start(spec, Kind::Exec).await {
             // A repeat of the request waits for the job the first started.
@@ -704,6 +785,175 @@ impl Jobs {
             stderr,
             duration_ms,
             stopped: status.as_ref().map_or(0, |s| s.stopped),
+        })
+    }
+
+    /// Runs an Exec that keeps no job under a shim in memory mode: nothing
+    /// is written to disk. Its stdin is the shim's lifeline: when this
+    /// worker dies, the shim stops the program's tree.
+    #[allow(clippy::too_many_lines)]
+    async fn exec_in_memory(
+        self: &Arc<Self>,
+        mut spec: ExecSpec,
+        cap: u64,
+        _budget: Budget,
+    ) -> Result<ExecResult, Error> {
+        let has_stdin = spec.stdin.is_some();
+        let stdin = spec.stdin.take().unwrap_or_default();
+        let this = Arc::clone(self);
+        let (_reserved, mut file) = blocking(move || {
+            let (reserved, _) = this.reserve_running()?;
+            let file = this.prepare(&spec, Kind::Exec, None, String::new())?;
+            Ok((reserved, file))
+        })
+        .await?;
+        file.stdin = has_stdin;
+        let timeout = Duration::from_millis(file.timeout_ms.unwrap_or(self.config.exec_timeout_ms));
+        let grace = file.stop_grace_ms;
+        let mut start = Vec::new();
+        shimpipe::write_json(
+            &mut start,
+            &shimpipe::Start {
+                spec: file,
+                output_cap: cap,
+            },
+        )
+        .and_then(|()| shimpipe::write_frame(&mut start, &stdin))
+        .map_err(|e| io_error(&e, "encoding the exec"))?;
+        drop(stdin);
+        let begun = Instant::now();
+        let mut command = tokio::process::Command::new(&self.shim);
+        command
+            .arg0("ghostd")
+            .arg("shim")
+            .arg("--memory")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut shim = command
+            .spawn()
+            .map_err(|e| io_error(&e, "starting the shim"))?;
+        let (Some(mut lifeline), Some(mut reports)) = (shim.stdin.take(), shim.stdout.take())
+        else {
+            give_up(shim, None, grace).await;
+            return Err(err(ErrorKind::Internal, "the shim has no pipes"));
+        };
+        // When the shim kills the program at its timeout, allow it the
+        // grace, the settle and a margin before giving up on it.
+        let last =
+            begun + timeout + SETTLE + Duration::from_millis(grace) + Duration::from_secs(10);
+        let started = tokio::time::timeout(START_WAIT, async {
+            use tokio::io::AsyncWriteExt as _;
+            lifeline.write_all(&start).await?;
+            lifeline.flush().await?;
+            let frame = shimpipe::read_frame_async(&mut reports, MAX_HEADER).await?;
+            shimpipe::parse::<Report>(&frame)
+        })
+        .await;
+        drop(start);
+        match started {
+            Ok(Ok(Report::Started { .. })) => {}
+            Ok(Ok(Report::FailedToStart { message })) => {
+                drop(lifeline);
+                let _ = shim.wait().await;
+                return Ok(ExecResult {
+                    job_id: String::new(),
+                    outcome: Outcome::FailedToStart { message },
+                    stdout: Output::default(),
+                    stderr: Output::default(),
+                    duration_ms: 0,
+                    stopped: 0,
+                });
+            }
+            Ok(_) => {
+                give_up(shim, Some(lifeline), grace).await;
+                return Err(err(
+                    ErrorKind::Internal,
+                    "the shim exited before it started the program",
+                ));
+            }
+            Err(_) => {
+                give_up(shim, Some(lifeline), grace).await;
+                return Err(err(
+                    ErrorKind::Internal,
+                    format!(
+                        "the shim did not start the program within {} s",
+                        START_WAIT.as_secs()
+                    ),
+                ));
+            }
+        }
+        let tail = usize::try_from(cap).unwrap_or(usize::MAX);
+        let ended = tokio::time::timeout_at(tokio::time::Instant::from_std(last), async {
+            let report = shimpipe::parse::<Report>(
+                &shimpipe::read_frame_async(&mut reports, MAX_HEADER).await?,
+            )?;
+            let stdout = shimpipe::read_frame_async(&mut reports, tail).await?;
+            let stderr = shimpipe::read_frame_async(&mut reports, tail).await?;
+            Ok::<_, io::Error>((report, stdout, stderr))
+        })
+        .await;
+        let Ok(Ok((
+            Report::Ended {
+                state,
+                code,
+                signal,
+                timed_out,
+                stopped,
+                started_at_ms,
+                ended_at_ms,
+                stdout: stdout_end,
+                stderr: stderr_end,
+            },
+            stdout,
+            stderr,
+        ))) = ended
+        else {
+            give_up(shim, Some(lifeline), grace).await;
+            return Err(err(
+                ErrorKind::Internal,
+                "the shim did not report the end of the exec; it was stopped",
+            ));
+        };
+        drop(lifeline);
+        // It exits right after its report.
+        tokio::spawn(async move {
+            let _ = shim.wait().await;
+        });
+        let outcome = match state {
+            _ if timed_out => Outcome::TimedOut { killed: true },
+            State::Exited => Outcome::Exited {
+                code: code.unwrap_or(-1),
+            },
+            State::Signaled => Outcome::Signaled {
+                signal: signal.unwrap_or(0),
+            },
+            State::Running | State::FailedToStart => {
+                return Err(err(
+                    ErrorKind::Internal,
+                    "the shim reported an end without the program's",
+                ));
+            }
+        };
+        let output = |data: Vec<u8>, end: shimpipe::StreamEnd| Output {
+            offset: end.total.saturating_sub(data.len() as u64),
+            total: end.total,
+            data,
+        };
+        let mut stdout = output(stdout, stdout_end);
+        let mut stderr = output(stderr, stderr_end);
+        fit_outputs(&mut stdout, &mut stderr, EXEC_OUTPUT_BUDGET);
+        let duration_ms = ended_at_ms.map_or_else(
+            || u64::try_from(begun.elapsed().as_millis()).unwrap_or(u64::MAX),
+            |end| end.saturating_sub(started_at_ms),
+        );
+        Ok(ExecResult {
+            job_id: String::new(),
+            outcome,
+            stdout,
+            stderr,
+            duration_ms,
+            stopped,
         })
     }
 
@@ -967,8 +1217,27 @@ enum StartError {
 
 /// What the blocking part of [`Jobs::start`] did.
 enum Created {
-    New(String, PathBuf),
+    New(String, PathBuf, Reserved),
     Exists(Started),
+}
+
+/// Stops a memory-mode shim that did not answer: SIGTERM (it stops the
+/// program's tree, as when its lifeline closes), and SIGKILL only if it is
+/// still there after the grace and a margin.
+async fn give_up(
+    mut shim: tokio::process::Child,
+    lifeline: Option<tokio::process::ChildStdin>,
+    grace_ms: u64,
+) {
+    if let Some(raw) = shim.id() {
+        let _ = kill(pid(raw), Signal::SIGTERM);
+    }
+    drop(lifeline);
+    let bound = Duration::from_millis(grace_ms) + Duration::from_secs(5);
+    if tokio::time::timeout(bound, shim.wait()).await.is_err() {
+        let _ = shim.start_kill();
+        let _ = shim.wait().await;
+    }
 }
 
 /// The SHA-256 of a request's spec as encoded on the wire, in hex.
@@ -1192,6 +1461,147 @@ mod tests {
         let mut left: Vec<String> = jobs.ids();
         left.sort();
         assert_eq!(left, ["j000000000000000a", "j000000000000000d"]);
+    }
+
+    /// Jobs whose memory-mode shim is a script that writes `reports`
+    /// (frames) and then runs `then`.
+    fn fake_shim(root: &Path, config: Config, reports: &[u8], then: &str) -> Arc<Jobs> {
+        use std::fmt::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let escaped = reports.iter().fold(String::new(), |mut s, b| {
+            let _ = write!(s, "\\{b:03o}");
+            s
+        });
+        let script = root.join("fake-shim");
+        fs::write(&script, format!("#!/bin/sh\nprintf '{escaped}'\n{then}\n")).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let jobs_root = root.join("jobs");
+        fs::create_dir(&jobs_root).unwrap();
+        let mut jobs = Jobs::new(jobs_root, config);
+        jobs.shim = script;
+        Arc::new(jobs)
+    }
+
+    fn started() -> Vec<u8> {
+        let mut out = Vec::new();
+        shimpipe::write_json(&mut out, &Report::Started { pid: 1 }).unwrap();
+        out
+    }
+
+    fn true_spec() -> ExecSpec {
+        ExecSpec {
+            program: Program::Argv(vec![b"true".to_vec()]),
+            ..ExecSpec::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_memory_exec_does_not_wait_behind_a_job_start() {
+        let root = tempfile::tempdir().unwrap();
+        let mut reports = started();
+        shimpipe::write_json(
+            &mut reports,
+            &Report::Ended {
+                state: State::Exited,
+                code: Some(0),
+                signal: None,
+                timed_out: false,
+                stopped: 0,
+                started_at_ms: 10,
+                ended_at_ms: Some(15),
+                stdout: shimpipe::StreamEnd { total: 5 },
+                stderr: shimpipe::StreamEnd::default(),
+            },
+        )
+        .unwrap();
+        shimpipe::write_frame(&mut reports, b"llo\n").unwrap();
+        shimpipe::write_frame(&mut reports, b"").unwrap();
+        let jobs = fake_shim(
+            root.path(),
+            Config::default(),
+            &reports,
+            "exec cat >/dev/null",
+        );
+        // A job start holds the start lock through its shim's start.
+        let _held = jobs.start_lock.lock().await;
+        let r = tokio::time::timeout(Duration::from_secs(5), jobs.exec(true_spec()))
+            .await
+            .expect("the exec waited for the start lock")
+            .unwrap();
+        assert_eq!(r.outcome, Outcome::Exited { code: 0 });
+        assert_eq!(r.job_id, "");
+        assert_eq!(r.duration_ms, 5);
+        assert_eq!((r.stdout.offset, r.stdout.total), (1, 5));
+        assert_eq!(r.stdout.data, b"llo\n");
+        // Its places are given back.
+        assert_eq!(jobs.reserved.load(Ordering::SeqCst), 0);
+        assert_eq!(jobs.memory_used.load(Ordering::SeqCst), 0);
+        assert_eq!(fs::read_dir(&jobs.root).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_shim_that_never_reports_the_end_is_stopped() {
+        let root = tempfile::tempdir().unwrap();
+        let pid_file = root.path().join("shim.pid");
+        let config = Config {
+            stop_grace_ms: 100,
+            ..Config::default()
+        };
+        let then = format!("echo $$ > '{}'; exec sleep 300", pid_file.display());
+        let jobs = fake_shim(root.path(), config, &started(), &then);
+        let mut spec = true_spec();
+        spec.timeout_ms = Some(100);
+        let e = jobs.exec(spec).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Internal, "{e:?}");
+        assert!(e.message.contains("did not report the end"), "{e:?}");
+        let shim: u32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // Stopped and reaped before the answer.
+        assert!(
+            !Path::new(&format!("/proc/{shim}")).exists(),
+            "the shim {shim} still runs"
+        );
+        assert_eq!(jobs.reserved.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_job_past_max_jobs_kept_wakes_the_collector() {
+        let root = tempfile::tempdir().unwrap();
+        let config = Config {
+            max_jobs_kept: 2,
+            ..Config::default()
+        };
+        let jobs = Arc::new(Jobs::new(root.path().to_path_buf(), config));
+        let woken = || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                tokio::time::timeout(Duration::from_millis(10), jobs.gc_wake.notified())
+                    .await
+                    .is_ok()
+            })
+        };
+        finished_job(root.path(), "j000000000000000a", 5, Some(5));
+        let spec = ExecSpec {
+            program: Program::Argv(vec![b"true".to_vec()]),
+            ..ExecSpec::default()
+        };
+        // Two kept: not yet past.
+        assert!(matches!(
+            jobs.create(&spec, Kind::Job),
+            Ok(Created::New(..))
+        ));
+        assert!(!woken());
+        assert!(matches!(
+            jobs.create(&spec, Kind::Job),
+            Ok(Created::New(..))
+        ));
+        assert!(woken());
     }
 
     #[test]
