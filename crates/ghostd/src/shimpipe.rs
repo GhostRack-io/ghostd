@@ -6,8 +6,9 @@
 //! open: it is the shim's lifeline. When it closes, the shim stops the
 //! program's whole tree as on SIGTERM and exits. The shim answers on its
 //! stdout with [`Report`] frames: [`Report::Started`] or
-//! [`Report::FailedToStart`], then one [`Report::Ended`] followed by two
-//! raw frames, the last bytes of stdout and of stderr.
+//! [`Report::FailedToStart`], then [`Report::Exited`] unless the end comes
+//! at once, then one [`Report::Ended`] followed by two raw frames, the
+//! last bytes of stdout and of stderr.
 //!
 //! A frame is a big-endian `u32` length and that many bytes; a [`Start`] or
 //! a [`Report`] is JSON. Both ends are the same binary, so nothing here is
@@ -45,8 +46,14 @@ pub enum Report {
     FailedToStart {
         message: String,
     },
-    /// Nothing is left of the Exec (daemons that started a session of
-    /// their own aside): the final state.
+    /// The program ended, and [`Report::Ended`] waits for what it left:
+    /// it comes within [`crate::shim::leftover_wait`] of this and the
+    /// output's last drain.
+    Exited,
+    /// The final state: nothing is left of the Exec (daemons that started
+    /// a session of their own aside), or, with `tree_gone` false, the
+    /// shim could not stop what the program left within
+    /// [`crate::shim::leftover_wait`] and goes on stopping it.
     Ended {
         state: State,
         code: Option<i32>,
@@ -57,6 +64,7 @@ pub enum Report {
         ended_at_ms: Option<u64>,
         stdout: StreamEnd,
         stderr: StreamEnd,
+        tree_gone: bool,
     },
 }
 

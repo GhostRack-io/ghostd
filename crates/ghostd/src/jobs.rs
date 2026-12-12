@@ -29,7 +29,7 @@ use crate::jobfiles::{
     StatusFile, claim_rule, log_name, read_spec, read_status, read_status_checked, rotated_name,
 };
 use crate::procfs;
-use crate::shim::SETTLE;
+use crate::shim::{SETTLE, leftover_wait};
 use crate::shimpipe::{self, MAX_HEADER, Report};
 use crate::util::{B64, atomic_write, err, io_error, now_ms, random_hex, resolve};
 
@@ -50,6 +50,10 @@ pub const POLL: Duration = Duration::from_millis(50);
 pub const MEMORY_EXEC_BUDGET: u64 = 64 * 1024 * 1024;
 /// How long a shim may take to start the program.
 const START_WAIT: Duration = Duration::from_secs(10);
+/// How much longer than a memory-mode shim's own bound for its end
+/// ([`leftover_wait`], and the output's last drain after it) the worker
+/// waits for its report.
+const REPORT_MARGIN: Duration = Duration::from_secs(5);
 
 pub struct Jobs {
     root: PathBuf,
@@ -715,10 +719,7 @@ impl Jobs {
                 }
                 (state @ (JobState::Exited { .. } | JobState::Signaled { .. }), Some(s)) => {
                     let seen = *ended_seen.get_or_insert(now);
-                    let bound = seen
-                        + SETTLE
-                        + Duration::from_millis(file.stop_grace_ms)
-                        + Duration::from_secs(10);
+                    let bound = seen + leftover_wait(file.stop_grace_ms);
                     if !live.busy || now >= bound {
                         break match state {
                             _ if s.timed_out => Outcome::TimedOut { killed: true },
@@ -796,12 +797,12 @@ impl Jobs {
         self: &Arc<Self>,
         mut spec: ExecSpec,
         cap: u64,
-        _budget: Budget,
+        budget: Budget,
     ) -> Result<ExecResult, Error> {
         let has_stdin = spec.stdin.is_some();
         let stdin = spec.stdin.take().unwrap_or_default();
         let this = Arc::clone(self);
-        let (_reserved, mut file) = blocking(move || {
+        let (reserved, mut file) = blocking(move || {
             let (reserved, _) = this.reserve_running()?;
             let file = this.prepare(&spec, Kind::Exec, None, String::new())?;
             Ok((reserved, file))
@@ -839,7 +840,8 @@ impl Jobs {
             return Err(err(ErrorKind::Internal, "the shim has no pipes"));
         };
         // When the shim kills the program at its timeout, allow it the
-        // grace, the settle and a margin before giving up on it.
+        // grace, the settle and a margin to say the program ended before
+        // giving up on it.
         let last =
             begun + timeout + SETTLE + Duration::from_millis(grace) + Duration::from_secs(10);
         let started = tokio::time::timeout(START_WAIT, async {
@@ -884,16 +886,8 @@ impl Jobs {
             }
         }
         let tail = usize::try_from(cap).unwrap_or(usize::MAX);
-        let ended = tokio::time::timeout_at(tokio::time::Instant::from_std(last), async {
-            let report = shimpipe::parse::<Report>(
-                &shimpipe::read_frame_async(&mut reports, MAX_HEADER).await?,
-            )?;
-            let stdout = shimpipe::read_frame_async(&mut reports, tail).await?;
-            let stderr = shimpipe::read_frame_async(&mut reports, tail).await?;
-            Ok::<_, io::Error>((report, stdout, stderr))
-        })
-        .await;
-        let Ok(Ok((
+        let ended = read_end(&mut reports, last, grace, tail).await;
+        let Ok((
             Report::Ended {
                 state,
                 code,
@@ -904,10 +898,11 @@ impl Jobs {
                 ended_at_ms,
                 stdout: stdout_end,
                 stderr: stderr_end,
+                tree_gone,
             },
             stdout,
             stderr,
-        ))) = ended
+        )) = ended
         else {
             give_up(shim, Some(lifeline), grace).await;
             return Err(err(
@@ -916,9 +911,13 @@ impl Jobs {
             ));
         };
         drop(lifeline);
-        // It exits right after its report.
+        // It exits right after its report, unless it could not stop what
+        // the program left: then it goes on, and keeps its place among the
+        // running and its memory, as a job's shim keeps its job running.
+        let held = (!tree_gone).then_some((reserved, budget));
         tokio::spawn(async move {
             let _ = shim.wait().await;
+            drop(held);
         });
         let outcome = match state {
             _ if timed_out => Outcome::TimedOut { killed: true },
@@ -1221,6 +1220,43 @@ enum Created {
     Exists(Started),
 }
 
+/// Reads a memory-mode shim's end: [`Report::Ended`] and the streams'
+/// last bytes. Until the shim says the program ended the bound is `last`;
+/// after [`Report::Exited`] the shim reports within [`leftover_wait`],
+/// and this waits [`REPORT_MARGIN`] more.
+async fn read_end(
+    reports: &mut tokio::process::ChildStdout,
+    last: Instant,
+    grace_ms: u64,
+    tail: usize,
+) -> io::Result<(Report, Vec<u8>, Vec<u8>)> {
+    async fn by<T>(deadline: Instant, read: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+        tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), read)
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+    }
+    let mut deadline = last;
+    loop {
+        let frame = by(deadline, shimpipe::read_frame_async(reports, MAX_HEADER)).await?;
+        match shimpipe::parse::<Report>(&frame)? {
+            Report::Exited => {
+                deadline = Instant::now() + leftover_wait(grace_ms) + REPORT_MARGIN;
+            }
+            report @ Report::Ended { .. } => {
+                let stdout = by(deadline, shimpipe::read_frame_async(reports, tail)).await?;
+                let stderr = by(deadline, shimpipe::read_frame_async(reports, tail)).await?;
+                return Ok((report, stdout, stderr));
+            }
+            Report::Started { .. } | Report::FailedToStart { .. } => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "a start report after the start",
+                ));
+            }
+        }
+    }
+}
+
 /// Stops a memory-mode shim that did not answer: SIGTERM (it stops the
 /// program's tree, as when its lifeline closes), and SIGKILL only if it is
 /// still there after the grace and a margin.
@@ -1488,6 +1524,51 @@ mod tests {
         out
     }
 
+    fn exited() -> Vec<u8> {
+        let mut out = Vec::new();
+        shimpipe::write_json(&mut out, &Report::Exited).unwrap();
+        out
+    }
+
+    /// An end: exit code 0 after 5 ms, and on stdout "llo\n", the last
+    /// of 5 bytes.
+    fn ended(stopped: u32, tree_gone: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        shimpipe::write_json(
+            &mut out,
+            &Report::Ended {
+                state: State::Exited,
+                code: Some(0),
+                signal: None,
+                timed_out: false,
+                stopped,
+                started_at_ms: 10,
+                ended_at_ms: Some(15),
+                stdout: shimpipe::StreamEnd { total: 5 },
+                stderr: shimpipe::StreamEnd::default(),
+                tree_gone,
+            },
+        )
+        .unwrap();
+        shimpipe::write_frame(&mut out, b"llo\n").unwrap();
+        shimpipe::write_frame(&mut out, b"").unwrap();
+        out
+    }
+
+    /// The pid a fake shim wrote to `file`.
+    async fn shim_pid(file: &Path) -> u32 {
+        for _ in 0..500 {
+            if let Some(pid) = fs::read_to_string(file)
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no pid in {}", file.display());
+    }
+
     fn true_spec() -> ExecSpec {
         ExecSpec {
             program: Program::Argv(vec![b"true".to_vec()]),
@@ -1498,24 +1579,7 @@ mod tests {
     #[tokio::test]
     async fn a_memory_exec_does_not_wait_behind_a_job_start() {
         let root = tempfile::tempdir().unwrap();
-        let mut reports = started();
-        shimpipe::write_json(
-            &mut reports,
-            &Report::Ended {
-                state: State::Exited,
-                code: Some(0),
-                signal: None,
-                timed_out: false,
-                stopped: 0,
-                started_at_ms: 10,
-                ended_at_ms: Some(15),
-                stdout: shimpipe::StreamEnd { total: 5 },
-                stderr: shimpipe::StreamEnd::default(),
-            },
-        )
-        .unwrap();
-        shimpipe::write_frame(&mut reports, b"llo\n").unwrap();
-        shimpipe::write_frame(&mut reports, b"").unwrap();
+        let reports = [started(), ended(0, true)].concat();
         let jobs = fake_shim(
             root.path(),
             Config::default(),
@@ -1560,6 +1624,73 @@ mod tests {
             .parse()
             .unwrap();
         // Stopped and reaped before the answer.
+        assert!(
+            !Path::new(&format!("/proc/{shim}")).exists(),
+            "the shim {shim} still runs"
+        );
+        assert_eq!(jobs.reserved.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn what_the_shim_cannot_stop_does_not_hold_the_answer() {
+        let root = tempfile::tempdir().unwrap();
+        let pid_file = root.path().join("shim.pid");
+        // The program ended, and what it left (a process in uninterruptible
+        // sleep) outlasts the shim's bound: the end comes as it is, and
+        // the shim goes on stopping it.
+        let reports = [started(), exited(), ended(1, false)].concat();
+        let then = format!("echo $$ > '{}'; exec sleep 300", pid_file.display());
+        let jobs = fake_shim(root.path(), Config::default(), &reports, &then);
+        let mut spec = true_spec();
+        spec.timeout_ms = Some(120_000);
+        let r = tokio::time::timeout(Duration::from_secs(5), jobs.exec(spec))
+            .await
+            .expect("the answer waited past the shim's report")
+            .unwrap();
+        assert_eq!(r.outcome, Outcome::Exited { code: 0 });
+        assert_eq!(r.stopped, 1);
+        assert_eq!((r.stdout.offset, r.stdout.total), (1, 5));
+        assert_eq!(r.stdout.data, b"llo\n");
+        // While its shim runs it keeps its place and its memory, as a
+        // job's shim keeps its job running.
+        let shim = shim_pid(&pid_file).await;
+        assert_eq!(jobs.reserved.load(Ordering::SeqCst), 1);
+        assert!(jobs.memory_used.load(Ordering::SeqCst) > 0);
+        let _ = kill(pid(shim), Signal::SIGKILL);
+        for _ in 0..500 {
+            if jobs.reserved.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(jobs.reserved.load(Ordering::SeqCst), 0);
+        assert_eq!(jobs.memory_used.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_shim_that_never_reports_the_end_after_the_exit_is_stopped() {
+        let root = tempfile::tempdir().unwrap();
+        let pid_file = root.path().join("shim.pid");
+        let config = Config {
+            stop_grace_ms: 100,
+            ..Config::default()
+        };
+        let then = format!("echo $$ > '{}'; exec sleep 300", pid_file.display());
+        let reports = [started(), exited()].concat();
+        let jobs = fake_shim(root.path(), config, &reports, &then);
+        let mut spec = true_spec();
+        spec.timeout_ms = Some(120_000);
+        let begun = Instant::now();
+        let e = tokio::time::timeout(Duration::from_mins(1), jobs.exec(spec))
+            .await
+            .expect("it waited for the timeout, not for the end's bound")
+            .unwrap_err();
+        let waited = begun.elapsed();
+        assert_eq!(e.kind, ErrorKind::Internal, "{e:?}");
+        assert!(e.message.contains("did not report the end"), "{e:?}");
+        // The shim's own bound from the program's end, and the margin.
+        assert!(waited >= leftover_wait(100) + REPORT_MARGIN, "{waited:?}");
+        let shim = shim_pid(&pid_file).await;
         assert!(
             !Path::new(&format!("/proc/{shim}")).exists(),
             "the shim {shim} still runs"

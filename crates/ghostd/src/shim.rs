@@ -106,8 +106,9 @@ impl Shared {
     }
 
     /// Memory mode: reports the final state and the streams' last bytes
-    /// to the worker, once nothing is left of the Exec.
-    fn end(&self) {
+    /// to the worker: once nothing is left of the Exec (`tree_gone`), or
+    /// when what the program left could not be stopped in time.
+    fn end(&self, tree_gone: bool) {
         let Keep::Memory(tails) = &self.keep else {
             return;
         };
@@ -128,6 +129,7 @@ impl Shared {
             stderr: StreamEnd {
                 total: stderr.total(),
             },
+            tree_gone,
         };
         let mut out = io::stdout().lock();
         let _ = shimpipe::write_json(&mut out, &report)
@@ -155,6 +157,20 @@ fn read_start() -> io::Result<(shimpipe::Start, Vec<u8>)> {
 /// to detach (a daemon forks, then its child calls `setsid`) before the
 /// rest of the job's session is stopped.
 pub const SETTLE: Duration = Duration::from_millis(500);
+
+/// How long past the settle and the grace an Exec's answer waits for what
+/// its program left. One the shim cannot remove (a process in
+/// uninterruptible sleep on a stalled disk, or one of another user) holds
+/// the answer no longer: it carries the end as it is, and the stop goes
+/// on.
+pub const LEFTOVER_WAIT: Duration = Duration::from_secs(10);
+
+/// How long after its program's end an Exec's answer may wait for what
+/// the program left: the settle, the grace and [`LEFTOVER_WAIT`].
+#[must_use]
+pub fn leftover_wait(grace_ms: u64) -> Duration {
+    SETTLE + Duration::from_millis(grace_ms) + LEFTOVER_WAIT
+}
 
 /// How often the shim counts the job's processes while nothing is being
 /// stopped. A count reads the job's own subtree in `/proc` (the children
@@ -382,11 +398,14 @@ fn run_job(dir: Option<&Path>) -> ExitCode {
         count: Count::new(),
     };
     let mut exit_seen: Option<Instant> = None;
-    let mut final_written = false;
+    // When the program's end went into the status.
+    let mut final_written: Option<Instant> = None;
+    // Memory mode: the end went to the worker, which answered the Exec.
+    let mut reported = false;
     let below = loop {
         let busy = supervise.stop.is_some()
             || supervise.leftovers.is_some()
-            || (exit_seen.is_some() && !final_written);
+            || (exit_seen.is_some() && final_written.is_none());
         let mut wait = if busy {
             Duration::from_millis(20)
         } else {
@@ -405,6 +424,9 @@ fn run_job(dir: Option<&Path>) -> ExitCode {
             wait = wait.min(d.saturating_duration_since(Instant::now()));
         }
         match rx.recv_timeout(wait) {
+            // The Exec is answered: what is left is stopped as before, and
+            // daemons are left.
+            Ok(Event::LifelineClosed) if reported => {}
             Ok(Event::Signal(SIGTERM | SIGINT) | Event::LifelineClosed) => {
                 // A stop takes everything below us, also what a program
                 // that already ended left in its own session.
@@ -462,7 +484,7 @@ fn run_job(dir: Option<&Path>) -> ExitCode {
         // us (they may keep them open), and at most 5 s in any case (a
         // process outside the tree could hold them).
         if let Some(seen) = exit_seen
-            && !final_written
+            && final_written.is_none()
             && (pipes_open == 0
                 || (progress.below > 0 && seen.elapsed() >= Duration::from_millis(100))
                 || seen.elapsed() >= Duration::from_secs(5))
@@ -472,14 +494,28 @@ fn run_job(dir: Option<&Path>) -> ExitCode {
                 // The usual case: nothing left to stop, one final write.
                 supervise.finish();
                 shared.write(true);
-                shared.end();
+                shared.end(true);
                 return ExitCode::SUCCESS;
             }
             shared.write(true);
-            final_written = true;
+            if dir.is_none() {
+                report(&Report::Exited);
+            }
+            final_written = Some(Instant::now());
         }
-        if final_written && progress.waiting == 0 {
+        if final_written.is_some() && progress.waiting == 0 {
             break progress.below;
+        }
+        // Memory mode: what cannot be stopped (see `LEFTOVER_WAIT`) holds
+        // the answer no longer than a job's Exec, whose worker answers
+        // from the job's directory then.
+        if dir.is_none()
+            && !reported
+            && final_written.is_some_and(|at| at.elapsed() >= leftover_wait(spec.stop_grace_ms))
+        {
+            shared.status().stopped = supervise.stopped();
+            shared.end(false);
+            reported = true;
         }
         if shared.dirty.load(Ordering::Relaxed) {
             shared.write(false);
@@ -503,7 +539,9 @@ fn run_job(dir: Option<&Path>) -> ExitCode {
     }
     supervise.finish();
     shared.write(true);
-    shared.end();
+    if !reported {
+        shared.end(true);
+    }
     ExitCode::SUCCESS
 }
 
@@ -733,11 +771,16 @@ impl Supervise<'_> {
         status.tree_gone = true;
         status.finished_at_ms = Some(now_ms());
         status.processes = 0;
-        status.stopped = self
-            .leftovers
+        status.stopped = self.stopped();
+    }
+
+    /// How many processes the program left in the job's session were
+    /// signalled after it ended by itself.
+    fn stopped(&self) -> u32 {
+        self.leftovers
             .as_ref()
             .and_then(|l| l.stop.as_ref())
-            .map_or(0, |s| u32::try_from(s.termed.len()).unwrap_or(u32::MAX));
+            .map_or(0, |s| u32::try_from(s.termed.len()).unwrap_or(u32::MAX))
     }
 
     /// Signals what appeared since and, past the grace, SIGKILLs all that

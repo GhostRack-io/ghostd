@@ -138,7 +138,9 @@ forks) depends on how it was started:
 
 - `Exec`: they are stopped the same way half a second later, before the
   answer, and `ExecResult.stopped` counts them (0 normally). A plain
-  background process does not outlive an `Exec`.
+  background process does not outlive an `Exec`. One that cannot be
+  stopped (in uninterruptible sleep, or another user's) holds the answer
+  at most 10 s past the grace.
 - `JobStart`: they belong to the job. The job lives as long as anything is
   left in its session; it finishes when none is left, or by `JobStop` or
   its timeout, which take the whole tree. So `JobStart(["sh", "-c",
