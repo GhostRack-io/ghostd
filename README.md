@@ -155,7 +155,7 @@ so.
 | `ghostd stdio [--client <label>]` | Relay stdin and stdout to the daemon, starting it when none runs. |
 | `ghostd setup` | Create the directories and a commented configuration file. |
 | `ghostd status` | JSON: whether the daemon runs, its pid and version, the socket, job counts. |
-| `ghostd stop` | Stop the daemon; jobs keep running. The next `ghostd stdio` starts it again. |
+| `ghostd stop` | Stop the daemon; jobs keep running, an Exec without a `job_id` is stopped. The next `ghostd stdio` starts it again. |
 | `ghostd daemon` | Run the supervisor in the foreground of a new session (what `ghostd stdio` starts). |
 | `ghostd --version` | |
 

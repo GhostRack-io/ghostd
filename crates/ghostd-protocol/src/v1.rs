@@ -272,7 +272,8 @@ pub struct ExecSpec {
     /// job, `Exec` waits for it and answers its result; another request
     /// under a kept job's ID is refused with `Conflict`). `None`: the
     /// server chooses, and an Exec of an argv without `keep_on_timeout`
-    /// keeps no job at all (its result's `job_id` is empty).
+    /// usually keeps no job (one that does not fit the in-memory budget
+    /// runs as a job); its result's `job_id` is then empty.
     pub job_id: Option<String>,
 }
 
