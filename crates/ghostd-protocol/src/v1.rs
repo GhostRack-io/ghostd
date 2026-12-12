@@ -271,7 +271,8 @@ pub struct ExecSpec {
     /// the same request again starts nothing new (`JobStart` answers the
     /// job, `Exec` waits for it and answers its result; another request
     /// under a kept job's ID is refused with `Conflict`). `None`: the
-    /// server chooses.
+    /// server chooses, and an Exec of an argv without `keep_on_timeout`
+    /// keeps no job at all (its result's `job_id` is empty).
     pub job_id: Option<String>,
 }
 
@@ -297,6 +298,8 @@ impl Default for Program {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecResult {
+    /// The job kept for the Exec; empty when none is (an Exec without a
+    /// `job_id` that ran in memory, or one that failed to start).
     pub job_id: String,
     pub outcome: Outcome,
     pub stdout: Output,
@@ -333,7 +336,8 @@ pub struct Output {
     #[serde(with = "serde_bytes")]
     pub data: Vec<u8>,
     /// The absolute offset of `data`'s first byte in the stream; more than
-    /// 0 means the earlier bytes are in the job's log.
+    /// 0 means earlier bytes were dropped, and they are in the job's log
+    /// when a job is kept (`ExecResult::job_id` not empty).
     pub offset: u64,
     /// All bytes the stream produced.
     pub total: u64,

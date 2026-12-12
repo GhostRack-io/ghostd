@@ -112,8 +112,21 @@ timeout_ms, output_cap, keep_on_timeout, name, job_id }`:
 - `stdin`: bytes for the program's stdin, else `/dev/null`.
 - `job_id`: the job's ID chosen by the client, `j` and 16 random lowercase
   hex digits (else the server chooses one); see [Retries](#retries).
+  Without one, an `Exec` may keep no job (see below).
 
-Every program runs as a job under its own shim, in its own process group.
+Every program runs under its own shim, in its own process group: a job's
+shim keeps its state and logs in the job's directory. An `Exec` without
+`job_id` or `keep_on_timeout`, whose `program` is an `Argv`, keeps no job:
+its shim keeps the last `output_cap` bytes of each stream in memory and
+writes nothing to disk, and its `ExecResult.job_id` is empty (`JobList`,
+`JobStatus` and `JobLogRead` do not know it). A client that wants the full
+log or a listed job chooses a `job_id`. Such an `Exec` holds its shim
+through a pipe: when the worker ends (an update, a crash, `ghostd stop`)
+before it answers, the shim stops the program's whole tree, so a client
+that gets no answer treats the `Exec` as not run to its end. (A `Script`,
+and an `Exec` that does not fit the 64 MiB the in-memory ones share, twice
+its `output_cap` and its stdin each, runs as a job.)
+
 Stopping one (a stop, a timeout) sends SIGTERM to its group and to every
 process below the shim, waits the grace, then SIGKILLs what remains until
 nothing below the shim is left, including processes that left the group or
@@ -148,7 +161,7 @@ not the job's, so it runs on when the job ends. A stop or timeout before the job
 | Request | Answer | Notes |
 |---|---|---|
 | `Ping` | `Pong` | |
-| `Exec(ExecSpec)` | `Exec(ExecResult)` | Runs to the end or `timeout_ms` (default 120 s, at most a day). `ExecResult { job_id, outcome, stdout, stderr, duration_ms, stopped }`; `outcome` `Exited { code }`, `Signaled { signal }`, `TimedOut { killed }` or `FailedToStart { message }`. Each `Output { data, offset, total }` holds the last `output_cap` bytes (default 256 KiB, at most 8 MiB); `offset > 0` means the earlier bytes are in the job's log. `keep_on_timeout` leaves the program running as job `job_id` (`killed: false`). After `FailedToStart` no job is kept and `job_id` is empty. `stopped`: how many processes the program left in its session were stopped after it ended (see above). |
+| `Exec(ExecSpec)` | `Exec(ExecResult)` | Runs to the end or `timeout_ms` (default 120 s, at most a day). `ExecResult { job_id, outcome, stdout, stderr, duration_ms, stopped }`; `outcome` `Exited { code }`, `Signaled { signal }`, `TimedOut { killed }` or `FailedToStart { message }`. Each `Output { data, offset, total }` holds the last `output_cap` bytes (default 256 KiB, at most 8 MiB); `offset > 0` means earlier bytes were dropped, and with a non-empty `job_id` they are in the job's log. `job_id` is empty when no job is kept: an `Exec` without `job_id` (see above), and after `FailedToStart`. `keep_on_timeout` leaves the program running as job `job_id` (`killed: false`). Memory execs count toward `max_running_jobs` with the running jobs (`Busy`). `stopped`: how many processes the program left in its session were stopped after it ended (see above). |
 | `JobStart(ExecSpec)` | `JobStarted { job_id }` | `timeout_ms` (default none) stops the job; `output_cap` and `keep_on_timeout` do not apply. |
 | `JobList { include_finished, limit }` | `Jobs([JobInfo])` | Newest first; `limit` 0 means 100. Without `include_finished`, the jobs not `finished`. |
 | `JobStatus { job_id }` | `Job(JobInfo)` | `JobInfo { job_id, name, argv_summary, state, started_at_ms, ended_at_ms, stdout_total, stderr_total, pid, processes, finished }`, `state` the program's: `Running`, `Exited { code }`, `Signaled { signal }` or `Lost` (its shim vanished before the job finished, also after the program ended: what is left of the job may still run, and nothing watches, stops or kills it any more). `processes`: the processes still in the job's session, the program included (0 once finished). `finished`: none is left and the final state is written, or the job is `Lost`. |
@@ -176,7 +189,8 @@ Then, on any connection:
   job's directory is created once.
 
 Once the job is removed (`JobRemove`, or collected after its retention)
-its ID is free again.
+its ID is free again. Finished jobs are collected every 10 minutes, and
+within a minute once more than `max_jobs_kept` are kept.
 
 ### Files
 
