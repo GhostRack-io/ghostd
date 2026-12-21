@@ -33,6 +33,54 @@ use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
+/// What the command of [`remote_command`] says on stderr when no candidate
+/// is executable.
+pub const NOT_INSTALLED: &str = "ghostd is not installed";
+
+/// The exit status of the command of [`remote_command`] when no candidate
+/// is executable.
+pub const NOT_INSTALLED_STATUS: i32 = 127;
+
+/// The one command to run on the far side of an SSH connection (or an SSH
+/// exec channel) to reach `ghostd stdio` under the client label `client`.
+///
+/// It starts the installed daemon by its full path, because non-login SSH
+/// sessions may omit installation directories from `PATH`. A fixed list of
+/// candidates is tried in order: the active NixOS generation, then the
+/// installer and Nix profile paths. If none is executable the command
+/// prints [`NOT_INSTALLED`] on stderr and exits with
+/// [`NOT_INSTALLED_STATUS`]. The script is in single quotes with no
+/// backslashes, so any login shell (fish and csh included) passes it to
+/// `sh` unchanged.
+///
+/// # Panics
+///
+/// If `client` is not 1 to 64 characters of `A-Za-z0-9._-` (what
+/// `ghostd stdio --client` accepts): the label goes into the script, so a
+/// caller passes a constant.
+#[must_use]
+pub fn remote_command(client: &str) -> String {
+    assert!(
+        (1..=64).contains(&client.len())
+            && client
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
+        "the ghostd client label must match [A-Za-z0-9._-]{{1,64}}"
+    );
+    format!(
+        concat!(
+            "sh -c 'for g in /run/current-system/sw/bin/ghostd ",
+            r#""$HOME/.local/bin/ghostd" /usr/local/bin/ghostd "#,
+            r#""$HOME/.nix-profile/bin/ghostd" "${{XDG_STATE_HOME:-$HOME/.local/state}}/nix/profile/bin/ghostd"; "#,
+            r#"do [ -x "$g" ] && exec "$g" stdio --client {client}; done; "#,
+            r#"echo "{not_installed}" >&2; exit {status}'"#,
+        ),
+        client = client,
+        not_installed = NOT_INSTALLED,
+        status = NOT_INSTALLED_STATUS,
+    )
+}
+
 /// How much of a spawned command's stderr is kept for error messages.
 const STDERR_KEPT: usize = 4096;
 

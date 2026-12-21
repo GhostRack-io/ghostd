@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `ghostd_client::remote_command(client)`: the command to run over SSH to
+  reach an installed `ghostd stdio` under a client label, with the fixed list
+  of install paths to try, and the `NOT_INSTALLED` answer and status.
+
 ## 2.0.0
 
 The wire protocol is unchanged (versions 1 and 2); what an `Exec` without a
